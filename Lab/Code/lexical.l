@@ -4,7 +4,7 @@
     #include <stdio.h>
     #include <stdlib.h>
 
-    YYSTYPE yylval;
+    extern YYSTYPE yylval;
     int lexnerrs = 0;
     int errline = -1;
     int comment_start = 0;
@@ -15,21 +15,20 @@
         HEX_ERROR,
         COMMENT_ERROR,
         UNDEFINED_ERROR
-    } Error_Code;
+    };
 
-    void error_handle(int error_code) {
+    static void error_handle(int error_code) {
         lexnerrs += 1;
-        if (errline >= yylineno) return;
-        errline = yylineno;
+        int report_line = (error_code == COMMENT_ERROR) ? comment_start : yylineno;
+        if (errline >= report_line) return;
+        errline = report_line;
         switch (error_code) {
             case UNDEFINED_ERROR: fprintf(stderr, "Error type A at Line %d: Mysterious characters \"%s\".\n", yylineno, yytext); break;
             case ID_ERROR: fprintf(stderr, "Error type A at Line %d: Illegal Identifier \"%s\".\n", yylineno, yytext); break;
             case OCT_ERROR: fprintf(stderr, "Error type A at Line %d: Illegal octal number \"%s\".\n", yylineno, yytext); break;
             case HEX_ERROR: fprintf(stderr, "Error type A at Line %d: Illegal hexadecimal number \"%s\".\n", yylineno, yytext); break;
-            //! 因为float error中存在".e"的情况，会将"a.e"等结果识别为错误，所以弃用这种识别。
-            // case FLOAT_ERROR: fprintf(stderr, "Error type A at Line %d: Illegal floating point number \"%s\".\n", yylineno, yytext); break;
             case COMMENT_ERROR: fprintf(stderr, "Error type A at Line %d: Unclosed comment \"/*\".\n", comment_start); break;
-            default: printf("Unhandled Error.\n"); break;
+            default: fprintf(stderr, "Error type A at Line %d: Unhandled Error.\n", yylineno); break;
         }
     }
 
@@ -41,7 +40,7 @@
         yylloc.last_column = yycolumn + yyleng - 1; \
         yycolumn += yyleng;
 
-    long long int Conv2Dec(int base);
+    static long long Conv2Dec(int base);
 %}
 
 /* regular definitions */
@@ -59,107 +58,88 @@ float_sci       (([0-9]+\.[0-9]*)|([0-9]*\.[0-9]+))[Ee][+-]?[0-9]+
 
 id              {letter_}({letter_}|{digit})*
 
-comment1        "//"[^\n]*"\n"
-/* comment2        \/\*(?:[^\*]|\*+[^\/\*])*\*+\/ */
+comment1        "//"[^\n]*
 
-/* error case (应该在正确情况之后)八进制与十进制错误存在冲突*/
+/* error case (应该在正确情况之后) 八进制与十进制错误存在冲突 */
 id_error        [0-9]({digit}*{letter_}{digit}*)+
 oct_error       0([0-7]*[89][0-7]*)+
 hex_error       0[xX](([0-9]|[A-Fa-f])*[G-Zg-z]([0-9]|[A-Fa-f])*)+
 
 %s COMMENT2
 
-%option yylineno
+%option yylineno noyywrap nounput noinput
 
 %%
 
 <INITIAL>{
-    {ws}        {/*no action and no return*/}
-    {comment1}  {/*no action and no return*/}
+    {ws}        {/* no action and no return */}
+    {comment1}  {/* single-line comment; trailing newline handled by \n rule */}
     "/*"        {comment_start = yylineno; BEGIN(COMMENT2);}
     "\n"        {yycolumn = 1;}
-    "if"        {yylval.type_node = CreateNode(TYPE_TERMINAL, "IF", yylineno, yycolumn); return IF;}
-    "else"      {yylval.type_node = CreateNode(TYPE_TERMINAL, "ELSE", yylineno, yycolumn); return ELSE;}
-    "while"     {yylval.type_node = CreateNode(TYPE_TERMINAL, "WHILE", yylineno, yycolumn); return WHILE;}
-    "struct"    {yylval.type_node = CreateNode(TYPE_TERMINAL, "STRUCT", yylineno, yycolumn); return STRUCT;}
-    "return"    {yylval.type_node = CreateNode(TYPE_TERMINAL, "RETURN", yylineno, yycolumn); return RETURN;}
-    "int"       {yylval.type_node = CreateNode(TYPE_TYPE, "int", yylineno, yycolumn); return TYPE;}
-    "float"     {yylval.type_node = CreateNode(TYPE_TYPE, "float", yylineno, yycolumn); return TYPE;}
-    {dec}       {yylval.type_node = CreateNode(TYPE_INT, yytext, yylineno, yycolumn); return INT;}
-    {oct}       {char buf[64]; snprintf(buf, 64, "%lld", Conv2Dec(8)); yylval.type_node = CreateNode(TYPE_INT, buf, yylineno, yycolumn); return INT;}
-    {hex}       {char buf[64]; snprintf(buf, 64, "%lld", Conv2Dec(16)); yylval.type_node = CreateNode(TYPE_INT, buf, yylineno, yycolumn); return INT;}
+    "if"        {yylval.type_node = CreateNode(TYPE_TERMINAL, "IF", yylineno, yylloc.first_column); return IF;}
+    "else"      {yylval.type_node = CreateNode(TYPE_TERMINAL, "ELSE", yylineno, yylloc.first_column); return ELSE;}
+    "while"     {yylval.type_node = CreateNode(TYPE_TERMINAL, "WHILE", yylineno, yylloc.first_column); return WHILE;}
+    "struct"    {yylval.type_node = CreateNode(TYPE_TERMINAL, "STRUCT", yylineno, yylloc.first_column); return STRUCT;}
+    "return"    {yylval.type_node = CreateNode(TYPE_TERMINAL, "RETURN", yylineno, yylloc.first_column); return RETURN;}
+    "int"       {yylval.type_node = CreateNode(TYPE_TYPE, "int", yylineno, yylloc.first_column); return TYPE;}
+    "float"     {yylval.type_node = CreateNode(TYPE_TYPE, "float", yylineno, yylloc.first_column); return TYPE;}
+    {dec}       {yylval.type_node = CreateNode(TYPE_INT, yytext, yylineno, yylloc.first_column); return INT;}
+    {oct}       {char buf[64]; snprintf(buf, sizeof(buf), "%lld", Conv2Dec(8)); yylval.type_node = CreateNode(TYPE_INT, buf, yylineno, yylloc.first_column); return INT;}
+    {hex}       {char buf[64]; snprintf(buf, sizeof(buf), "%lld", Conv2Dec(16)); yylval.type_node = CreateNode(TYPE_INT, buf, yylineno, yylloc.first_column); return INT;}
     {float}     |
-    {float_sci} {yylval.type_node = CreateNode(TYPE_FLOAT, yytext, yylineno, yycolumn); return FLOAT;}
-    {id}        {yylval.type_node = CreateNode(TYPE_ID, yytext, yylineno, yycolumn); return ID;}
-    ";"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "SEMI", yylineno, yycolumn); return SEMI;}
-    ","         {yylval.type_node = CreateNode(TYPE_TERMINAL, "COMMA", yylineno, yycolumn); return COMMA;}
-    "="         {yylval.type_node = CreateNode(TYPE_TERMINAL, "ASSIGNOP", yylineno, yycolumn); return ASSIGNOP;}
-    ">"         {yylval.type_node = CreateNode(TYPE_RELOP, "GT", yylineno, yycolumn); return RELOP;}
-    "<"         {yylval.type_node = CreateNode(TYPE_RELOP, "LT", yylineno, yycolumn); return RELOP;}
-    ">="        {yylval.type_node = CreateNode(TYPE_RELOP, "GE", yylineno, yycolumn); return RELOP;}
-    "<="        {yylval.type_node = CreateNode(TYPE_RELOP, "LE", yylineno, yycolumn); return RELOP;}
-    "=="        {yylval.type_node = CreateNode(TYPE_RELOP, "EQ", yylineno, yycolumn); return RELOP;}
-    "!="        {yylval.type_node = CreateNode(TYPE_RELOP, "NE", yylineno, yycolumn); return RELOP;}
-    "&&"        {yylval.type_node = CreateNode(TYPE_TERMINAL, "AND", yylineno, yycolumn); return AND;}
-    "||"        {yylval.type_node = CreateNode(TYPE_TERMINAL, "OR", yylineno, yycolumn); return OR;}
-    "."         {yylval.type_node = CreateNode(TYPE_TERMINAL, "DOT", yylineno, yycolumn); return DOT;}
-    "!"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "NOT", yylineno, yycolumn); return NOT;}
-    "+"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "PLUS", yylineno, yycolumn); return PLUS;}
-    "-"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "MINUS", yylineno, yycolumn); return SUB;}
-    "*"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "STAR", yylineno, yycolumn); return STAR;}
-    "/"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "DIV", yylineno, yycolumn); return DIV;}
-    "("         {yylval.type_node = CreateNode(TYPE_TERMINAL, "LP", yylineno, yycolumn); return LP;}
-    ")"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "RP", yylineno, yycolumn); return RP;}
-    "["         {yylval.type_node = CreateNode(TYPE_TERMINAL, "LB", yylineno, yycolumn); return LB;}
-    "]"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "RB", yylineno, yycolumn); return RB;}
-    "{"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "LC", yylineno, yycolumn); return LC;}
-    "}"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "RC", yylineno, yycolumn); return RC;}
+    {float_sci} {yylval.type_node = CreateNode(TYPE_FLOAT, yytext, yylineno, yylloc.first_column); return FLOAT;}
+    {id}        {yylval.type_node = CreateNode(TYPE_ID, yytext, yylineno, yylloc.first_column); return ID;}
+    ";"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "SEMI", yylineno, yylloc.first_column); return SEMI;}
+    ","         {yylval.type_node = CreateNode(TYPE_TERMINAL, "COMMA", yylineno, yylloc.first_column); return COMMA;}
+    "="         {yylval.type_node = CreateNode(TYPE_TERMINAL, "ASSIGNOP", yylineno, yylloc.first_column); return ASSIGNOP;}
+    ">"         {yylval.type_node = CreateNode(TYPE_RELOP, "GT", yylineno, yylloc.first_column); return RELOP;}
+    "<"         {yylval.type_node = CreateNode(TYPE_RELOP, "LT", yylineno, yylloc.first_column); return RELOP;}
+    ">="        {yylval.type_node = CreateNode(TYPE_RELOP, "GE", yylineno, yylloc.first_column); return RELOP;}
+    "<="        {yylval.type_node = CreateNode(TYPE_RELOP, "LE", yylineno, yylloc.first_column); return RELOP;}
+    "=="        {yylval.type_node = CreateNode(TYPE_RELOP, "EQ", yylineno, yylloc.first_column); return RELOP;}
+    "!="        {yylval.type_node = CreateNode(TYPE_RELOP, "NE", yylineno, yylloc.first_column); return RELOP;}
+    "&&"        {yylval.type_node = CreateNode(TYPE_TERMINAL, "AND", yylineno, yylloc.first_column); return AND;}
+    "||"        {yylval.type_node = CreateNode(TYPE_TERMINAL, "OR", yylineno, yylloc.first_column); return OR;}
+    "."         {yylval.type_node = CreateNode(TYPE_TERMINAL, "DOT", yylineno, yylloc.first_column); return DOT;}
+    "!"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "NOT", yylineno, yylloc.first_column); return NOT;}
+    "+"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "PLUS", yylineno, yylloc.first_column); return PLUS;}
+    "-"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "MINUS", yylineno, yylloc.first_column); return SUB;}
+    "*"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "STAR", yylineno, yylloc.first_column); return STAR;}
+    "/"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "DIV", yylineno, yylloc.first_column); return DIV;}
+    "("         {yylval.type_node = CreateNode(TYPE_TERMINAL, "LP", yylineno, yylloc.first_column); return LP;}
+    ")"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "RP", yylineno, yylloc.first_column); return RP;}
+    "["         {yylval.type_node = CreateNode(TYPE_TERMINAL, "LB", yylineno, yylloc.first_column); return LB;}
+    "]"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "RB", yylineno, yylloc.first_column); return RB;}
+    "{"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "LC", yylineno, yylloc.first_column); return LC;}
+    "}"         {yylval.type_node = CreateNode(TYPE_TERMINAL, "RC", yylineno, yylloc.first_column); return RC;}
     {oct_error} {error_handle(OCT_ERROR); yylval.type_node = NULL; return INT;}
     {hex_error} {error_handle(HEX_ERROR); yylval.type_node = NULL; return INT;}
-    {id_error} {error_handle(ID_ERROR); yylval.type_node = NULL; return ID;}
+    {id_error}  {error_handle(ID_ERROR); yylval.type_node = NULL; return ID;}
     .           {error_handle(UNDEFINED_ERROR);}
 }
 
 <COMMENT2>{
     "*/"        {BEGIN(INITIAL);}
-    .|"\n"      {/*no action and no return*/}
+    "\n"        {yycolumn = 1;}
+    .           {/* no action and no return */}
     <<EOF>>     {error_handle(COMMENT_ERROR); yyterminate();}
 }
 
 %%
 
-long long int Conv2Dec(int base)
+static long long Conv2Dec(int base)
 {
-    long long int val = 0;
+    unsigned long long val = 0;
     switch (base) {
-        case 10: val = atoi(yytext); break;
-        case 8: {
-            for (int i = 1; i < yyleng; i++){
-                int temp = yytext[i] - '0';
-                val = 8 * val + temp;
-            }
-            break;
-        }
-        case 16: {
-            for (int i = 2; i < yyleng; i++) {
-                int temp = 0;
-                if (yytext[i] >= '0' && yytext[i] <= '9'){
-                    temp = yytext[i] - '0';
-                }
-                else if (yytext[i] >= 'a' && yytext[i] <= 'f') {
-                    temp = yytext[i] - 'a' + 10;
-                }
-                else if (yytext[i] >= 'A' && yytext[i] <= 'F') {
-                    temp = yytext[i] - 'A' + 10;
-                }
-                else {
-                    printf("There must be something wrong!!");
-                }
-                val = 16 * val + temp;
-            }
-            break;
-        }
-        default: printf("This is impossible!"); break;
+        case 10:
+            return strtoll(yytext, NULL, 10);
+        case 8:
+            val = strtoull(yytext + 1, NULL, 8);
+            return (long long)val;
+        case 16:
+            val = strtoull(yytext + 2, NULL, 16);
+            return (long long)val;
+        default:
+            return 0;
     }
-    return val;
 }
