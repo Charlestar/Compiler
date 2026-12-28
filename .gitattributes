@@ -1,3 +1,7 @@
+# Enforce LF line endings for shell scripts and Makefile on Linux/WSL
+test.sh text eol=lf
+Lab/Code/Makefile text eol=lf
+
 # Exclude course test suites, expected outputs, and generated fixtures from
 # GitHub Linguist statistics so repository language detection reflects C / Yacc / Lex.
 Test1/** linguist-vendored
