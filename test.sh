@@ -1,7 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
 path="Lab/Test/"
-files=$(ls $path)
-for filename in $files
-do
-   echo -e "\n" $filename
-   ./Lab/Code/parser $path$filename
+for file in "${path}"*.cmm; do
+    echo "=== $(basename "$file") ==="
+    ./Lab/Code/parser "$file" -
 done
