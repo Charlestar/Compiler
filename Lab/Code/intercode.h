@@ -14,17 +14,27 @@ extern Node *root;
 extern int depth;
 
 enum { EQ = 0, LT, GT, NE, GE, LE };
-#define revRel(x) ((x + 3) % 6)
+#define revRel(x) (((x) + 3) % 6)
 
 typedef struct Operand_ {
-    enum { OP_VARIABLE = 1, OP_INT, OP_FLOAT, OP_TEMP_VAR, OP_LABEL, OP_FUNCTION, OP_RELOP } kind;
+    enum {
+        OP_VARIABLE = 1,
+        OP_INT,
+        OP_FLOAT,
+        OP_TEMP_VAR,
+        OP_LABEL,
+        OP_FUNCTION,
+        OP_RELOP
+    } kind;
     union {
-        int i;
+        int id;
+        long long val;
         float f;
-        char *name;
+        const char *name;
     } u;
     int isAddress;
     Type *type;
+    struct Operand_ *next_alloc;
 } Operand;
 
 typedef struct InterCode_ {

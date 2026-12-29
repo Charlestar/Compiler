@@ -5,14 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define HASH_SIZE 0x3fff
+#define HASH_MASK 0x3fff
+#define HASH_SIZE (HASH_MASK + 1)
 #define MAX_DEPTH 1000
 #define TRUE 1
 #define FALSE 0
 
-enum { INT, FLOAT } basic_type;
+enum { INT, FLOAT };
 // DEF定义只能有一次，DEC声明可以多次
-enum { DEC, DEF } func_status;
+enum { DEC, DEF };
 
 typedef struct Type_ {
     enum { BASIC, ARRAY, STRUCTURE, FUNCTION } kind;
@@ -36,16 +37,18 @@ typedef struct Type_ {
             int status;
         } function;
     } u;
+    struct Type_* next_alloc;
 } Type;
 
 typedef struct FieldList_ {
-    char* name;               // 域的名字
+    const char* name;         // 域的名字
     struct Type_* type;       // 域的类型
     struct FieldList_* next;  // 下一个域
+    struct FieldList_* next_alloc;
 } FieldList;
 
 typedef struct HashNode_ {
-    char* name;
+    const char* name;
     struct Type_* type;
     int depth;
     int id;        // 用于在中间代码中给变量重命名
@@ -54,22 +57,24 @@ typedef struct HashNode_ {
     struct HashNode_* next_field_symbol;
 } HashNode;
 
-HashNode* HashTable[HASH_SIZE];
+extern HashNode* HashTable[HASH_SIZE];
 // 域中元素是倒着插入到DepthStack的链表的。
-HashNode* DepthStack[MAX_DEPTH];
+extern HashNode* DepthStack[MAX_DEPTH];
 extern int depth;
 extern Type Type_int;
 extern Type Type_float;
 
-extern HashNode* initSymbol(char* name, Type* type, int depth);
-extern FieldList* initFieldList(char* name, Type* type);
+extern Type* allocType(int kind);
+extern HashNode* initSymbol(const char* name, Type* type, int d);
+extern FieldList* initFieldList(const char* name, Type* type);
 extern void insertSymbol(HashNode* hashnode);
-extern HashNode* findSymbol(char* name);
-extern void delField(int depth);
+extern HashNode* findSymbol(const char* name);
+extern void delField(int d);
 extern void delSymbol(HashNode* del);
-extern void push();
-extern void pop();
+extern void push(void);
+extern void pop(void);
 extern FieldList* conv2FieldList(int d);
-extern void initHashTable();
+extern void initHashTable(void);
+extern void resetSymbolTable(void);
 
 #endif

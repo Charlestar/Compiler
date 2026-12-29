@@ -1,0 +1,18 @@
+# Build outputs
+Lab/parser
+Lab/Code/parser
+Lab/Code/parser.exe
+Lab/Code/*.o
+Lab/Code/*.d
+Lab/Code/lex.yy.c
+Lab/Code/syntax.tab.c
+Lab/Code/syntax.tab.h
+Lab/Code/syntax.output
+
+# Generated IR and temporary files
+Lab/Code/*.ir
+Lab/Test/*.ir
+core
+*~
+*.swp
+.DS_Store

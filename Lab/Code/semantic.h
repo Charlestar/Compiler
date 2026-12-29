@@ -32,16 +32,16 @@ enum {
     REDEFINED_STRUCT,   // 16 结构体名与前面定义的变量重复
     UNDEFINED_STRUCT,   // 17 使用未定义过的结构体
     FUNC_DEC_NO_DEF,    // 18 函数进行了声明但没有被定义
-    FUNC_DEC_MISS,      // 19 函数的多次声明相互冲突或声明与定义相互冲突
-} semantic_error_code;
+    FUNC_DEC_MISS       // 19 函数的多次声明相互冲突或声明与定义相互冲突
+};
 
 typedef struct FuncRecord_ {
-    char* name;
+    const char* name;
     int line;
     int defined;
     struct FuncRecord_* next;
 } FuncRecord;
 
-extern void analyseSemantic(Node* node);
+extern int analyseSemantic(Node* node);
 
 #endif

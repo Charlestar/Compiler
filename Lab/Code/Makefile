@@ -1,42 +1,45 @@
-# GNU make手册：http://www.gnu.org/software/make/manual/make.html
-# ************ 遇到不明白的地方请google以及阅读手册 *************
+# GNU Make build rules for NJU C-- Compiler (Lex / Yacc / Semantic / IR)
 
-# 编译器设定和编译选项
 CC = gcc
 FLEX = flex
 BISON = bison
-CFLAGS = -std=c99
+CFLAGS = -std=c99 -Wall -Wextra -MMD -MP
+GEN_CFLAGS = -std=gnu99 $(filter -g% -O% -fsanitize=%,$(CFLAGS))
 
-# 编译目标：src目录下的所有.c文件
-CFILES = $(shell find ./ -name "*.c")
+CFILES = $(filter-out lex.yy.c syntax.tab.c,$(wildcard *.c))
 OBJS = $(CFILES:.c=.o)
-LFILE = $(shell find ./ -name "*.l")
-YFILE = $(shell find ./ -name "*.y")
-LFC = $(shell find ./ -name "*.l" | sed s/[^/]*\\.l/lex.yy.c/)
-YFC = $(shell find ./ -name "*.y" | sed s/[^/]*\\.y/syntax.tab.c/)
-LFO = $(LFC:.c=.o)
-YFO = $(YFC:.c=.o)
+LFILE = lexical.l
+YFILE = syntax.y
+LFC = lex.yy.c
+YFC = syntax.tab.c
+YFH = syntax.tab.h
+YFO = syntax.tab.o
 
-parser: syntax $(filter-out $(LFO),$(OBJS))
-	$(CC) -o parser $(filter-out $(LFO),$(OBJS)) -lfl -ly
+.PHONY: all clean test
 
-syntax: lexical syntax-c
-	$(CC) -c $(YFC) -o $(YFO)
+all: parser
 
-lexical: $(LFILE)
+parser: $(YFO) $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $(YFO) $(OBJS)
+
+$(YFO): $(YFC) $(LFC) tree.h
+	$(CC) $(GEN_CFLAGS) -c $(YFC) -o $(YFO)
+
+$(LFC): $(LFILE) $(YFH)
 	$(FLEX) -o $(LFC) $(LFILE)
 
-syntax-c: $(YFILE)
+$(YFC): $(YFILE)
 	$(BISON) -o $(YFC) -d -v $(YFILE)
 
--include $(patsubst %.o, %.d, $(OBJS))
+$(YFH): $(YFC)
+	@test -f $@ || $(BISON) -o $(YFC) -d -v $(YFILE)
 
-# 定义的一些伪目标
-.PHONY: clean test
-test:
-	./parser ../Test/test1.cmm
+-include $(OBJS:.o=.d)
+
+test: parser
+	./parser ../Test/test1.cmm -
+
 clean:
-	rm -f parser lex.yy.c syntax.tab.c syntax.tab.h syntax.output
-	rm -f $(OBJS) $(OBJS:.o=.d)
-	rm -f $(LFC) $(YFC) $(YFC:.c=.h)
+	rm -f parser parser.exe $(LFC) $(YFC) $(YFH) syntax.output
+	rm -f $(OBJS) $(OBJS:.o=.d) $(YFO)
 	rm -f *~

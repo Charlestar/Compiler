@@ -2,29 +2,35 @@
 
 #define WHITE_SPACE "  "
 
-Node* CreateNode(int type, char data[], int line, int column)
+static Node* alloc_head = NULL;
+
+Node* CreateNode(int type, const char* data, int line, int column)
 {
-    // creation and assignment
-    Node* node = (Node*)malloc(sizeof(Node));
+    Node* node = (Node*)calloc(1, sizeof(Node));
+    if (node == NULL) {
+        perror("calloc");
+        exit(EXIT_FAILURE);
+    }
+
+    node->next_alloc = alloc_head;
+    alloc_head = node;
+
     node->type = type;
-    if (data == NULL)
-        strcpy(node->data.str, "");
-    else {
+    if (data == NULL) {
+        node->data.str[0] = '\0';
+    } else {
         if (type == TYPE_INT) {
-            node->data.i = atoi(data);
+            node->data.i = strtoll(data, NULL, 10);
         } else if (type == TYPE_FLOAT) {
-            node->data.f = atof(data);
+            node->data.f = strtod(data, NULL);
         } else {
-            strcpy(node->data.str, data);
+            snprintf(node->data.str, sizeof(node->data.str), "%s", data);
         }
     }
 
     node->line = line;
     node->column = column;
-
-    // initialization
     node->level = 0;
-    memset(node->children, 0, sizeof(node->children));  //理论上等价于全赋值为NULL
     node->child_ptr = 0;
     node->prod_id = -1;
     return node;
@@ -33,7 +39,9 @@ Node* CreateNode(int type, char data[], int line, int column)
 void AddChild(Node* parent, int prod_id, Node* child)
 {
     if (parent == NULL) return;
-    parent->children[parent->child_ptr++] = child;
+    if (parent->child_ptr < MAX_CHILD) {
+        parent->children[parent->child_ptr++] = child;
+    }
     parent->prod_id = prod_id;
 }
 
@@ -44,7 +52,10 @@ void AddChildren(Node* parent, int prod_id, int childnum, ...)
     va_list child_list;
     va_start(child_list, childnum);
     for (int i = 0; i < childnum; i++) {
-        parent->children[parent->child_ptr++] = va_arg(child_list, Node*);
+        Node* child = va_arg(child_list, Node*);
+        if (parent->child_ptr < MAX_CHILD) {
+            parent->children[parent->child_ptr++] = child;
+        }
     }
     va_end(child_list);
 }
@@ -71,19 +82,16 @@ int PrintNode(Node* node)
         printf("ID: %s\n", node->data.str);
         break;
     case TYPE_INT:
-        // 对于2147483648这个数，实际是超出了int范围的，但因为前面有个负号被单独处理了，实际是合法的
-        // 这里int我使用long long进行存储，在把负号加回来时应当注意。
         printf("INT: %lld\n", node->data.i);
         break;
     case TYPE_FLOAT:
-        // 此处强转float可能会造成精度损失，如果不转将以double输出。
         printf("FLOAT: %f\n", (float)node->data.f);
         break;
     case TYPE_RELOP:
         printf("RELOP\n");
         break;
     default:
-        printf("Wrrong TYPE when print a node!\n");
+        printf("Wrong TYPE when printing a node!\n");
         break;
     }
     return has_child;
@@ -97,7 +105,16 @@ void PrintTree(Node* root, int level)
         for (int i = 0; i < root->child_ptr; i++) {
             PrintTree(root->children[i], level + 1);
         }
-    } else {
-        return;
     }
+}
+
+void FreeAllNodes(void)
+{
+    Node* cur = alloc_head;
+    while (cur != NULL) {
+        Node* next = cur->next_alloc;
+        free(cur);
+        cur = next;
+    }
+    alloc_head = NULL;
 }

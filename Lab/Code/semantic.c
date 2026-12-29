@@ -1,12 +1,27 @@
 #include "semantic.h"
 
-#include <assert.h>
+#include <stdint.h>
 
 #define DEBUG FALSE
-// 指示当前处理的是不是结构体,被处理为一个数组是因为更便于处理嵌套结构体的情况
-int isStruct[MAX_DEPTH];
+#define EQ_CACHE_SIZE 4096
+#define MAX_VISIT_DEPTH 256
 
-FuncRecord* func_head = NULL;
+// 指示当前处理的是不是结构体，使用数组以支持嵌套结构体
+static int isStruct[MAX_DEPTH];
+static FuncRecord* func_head = NULL;
+static int semantic_errs = 0;
+
+// 结构等价缓存与递归访问栈，避免复杂/循环结构体比较超时
+typedef struct TypePair_ {
+    Type* a;
+    Type* b;
+    int valid;
+} TypePair;
+
+static TypePair eq_cache[EQ_CACHE_SIZE];
+static Type* visit_l[MAX_VISIT_DEPTH];
+static Type* visit_r[MAX_VISIT_DEPTH];
+static int visit_top = 0;
 
 static void Program(Node* node);
 static void ExtDefList(Node* node);
@@ -14,7 +29,7 @@ static void ExtDef(Node* node);
 static void ExtDecList(Type* type, Node* node);
 static Type* Specifier(Node* node);
 static Type* StructSpecifier(Node* node);
-static char* VarDec(HashNode* hash, Node* node);
+static const char* VarDec(HashNode* hash, Node* node);
 static HashNode* FunDec(Type* return_type, Node* fun_dec);
 static FieldList* VarList(Node* node);
 static void ParamDec(Node* param_dec);
@@ -27,29 +42,77 @@ static void DecList(Type* type, Node* node);
 static void Dec(Type* type, Node* node);
 static Type* Exp(Node* node);
 
-static void errorHandler(int error_code, int line, char* msg);
-static Type* findFieldID(Type* type, char* name);
+static void errorHandler(int error_code, int line, const char* msg);
+static Type* findFieldID(Type* type, const char* name);
 static int checkFuncCall(HashNode* func, Node* args);
 static int checkType(Type* l, Type* r);
 static int checkField(FieldList* field1, FieldList* field2);
-static int checkFuncDEF();
+static int checkFuncDEF(void);
 static int checkAllow(HashNode* node, int line);
+static int checkStructType(HashNode* hashnode);
+static FuncRecord* initFuncRecord(const char* name, int line, int defined);
+static void addFuncRecord(const char* name, int line, int defined);
+static void freeFuncRecords(void);
 
-FuncRecord* initFuncRecord(char* name, int line, int defined);
-void addFuncRecord(char* name, int line, int defined);
+static size_t pairHash(Type* a, Type* b)
+{
+    uintptr_t x = (uintptr_t)a;
+    uintptr_t y = (uintptr_t)b;
+    if (x > y) {
+        uintptr_t tmp = x;
+        x = y;
+        y = tmp;
+    }
+    return (size_t)(((x >> 4) * 2654435761u ^ (y >> 4) * 40503u) & (EQ_CACHE_SIZE - 1));
+}
 
-int checkStructType(HashNode* hashnode);
+static int eqCacheLookup(Type* a, Type* b)
+{
+    size_t idx = pairHash(a, b);
+    for (int step = 0; step < 8; step++) {
+        size_t slot = (idx + (size_t)step) & (EQ_CACHE_SIZE - 1);
+        if (!eq_cache[slot].valid) return FALSE;
+        if ((eq_cache[slot].a == a && eq_cache[slot].b == b) ||
+            (eq_cache[slot].a == b && eq_cache[slot].b == a)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void eqCacheInsert(Type* a, Type* b)
+{
+    size_t idx = pairHash(a, b);
+    for (int step = 0; step < 8; step++) {
+        size_t slot = (idx + (size_t)step) & (EQ_CACHE_SIZE - 1);
+        if (!eq_cache[slot].valid ||
+            (eq_cache[slot].a == a && eq_cache[slot].b == b) ||
+            (eq_cache[slot].a == b && eq_cache[slot].b == a)) {
+            eq_cache[slot].a = a;
+            eq_cache[slot].b = b;
+            eq_cache[slot].valid = TRUE;
+            return;
+        }
+    }
+    eq_cache[idx].a = a;
+    eq_cache[idx].b = b;
+    eq_cache[idx].valid = TRUE;
+}
 
 /*
 Program : ExtDefList
 */
-void Program(Node* node) { ExtDefList(node->children[0]); }
+static void Program(Node* node)
+{
+    if (NULL == node) return;
+    ExtDefList(node->children[0]);
+}
 
 /*
 ExtDefList : ExtDef ExtDefList
            | %empty
 */
-void ExtDefList(Node* node)
+static void ExtDefList(Node* node)
 {
     if (NULL == node) return;
     if (TRUE == DEBUG) printf("ExtDefList\n");
@@ -66,11 +129,17 @@ ExtDef 	: Specifier ExtDecList ";"  0
         | Specifier FunDec CompSt   2
         | Specifier FunDec ";"      3
 */
-void ExtDef(Node* node)
+static void ExtDef(Node* node)
 {
+    if (NULL == node) return;
     if (TRUE == DEBUG) printf("ExtDef\n");
     Type* type = Specifier(node->children[0]);
-    if (NULL == type) return;
+    if (NULL == type) {
+        if (2 == node->prod_id) {
+            CompSt(node->children[2], NULL);
+        }
+        return;
+    }
     if (2 == node->prod_id) {  // Specifier FunDec CompSt
         HashNode* func = FunDec(type, node->children[1]);
         if (NULL == func) {
@@ -79,10 +148,15 @@ void ExtDef(Node* node)
         }
         func->type->u.function.status = DEF;
         addFuncRecord(func->name, node->line, TRUE);
+        int inserted = FALSE;
         if (TRUE == checkAllow(func, node->line)) {
             insertSymbol(func);
+            inserted = TRUE;
         }
         CompSt(node->children[2], func->type->u.function.return_type);
+        if (!inserted) {
+            free(func);
+        }
     } else if (3 == node->prod_id) {  // Specifier FunDec ";"
         HashNode* func = FunDec(type, node->children[1]);
         // 因为函数的参数还存在depth+1的栈上，对于函数声明，要清空这些内容
@@ -92,6 +166,8 @@ void ExtDef(Node* node)
         addFuncRecord(func->name, node->line, FALSE);
         if (TRUE == checkAllow(func, node->line)) {
             insertSymbol(func);
+        } else {
+            free(func);
         }
     } else if (1 == node->prod_id) {
         // 插入结构体的操作在StructSpecifier中完成
@@ -99,7 +175,7 @@ void ExtDef(Node* node)
     } else if (0 == node->prod_id) {
         ExtDecList(type, node->children[1]);
     } else {
-        printf("There must be something wrong when build ExtDef node!");
+        errorHandler(UNHANDLED, node->line, "Invalid ExtDef production");
     }
 }
 
@@ -107,19 +183,18 @@ void ExtDef(Node* node)
 ExtDecList : VarDec
            | VarDec , ExtDecList
 */
-void ExtDecList(Type* type, Node* node)
+static void ExtDecList(Type* type, Node* node)
 {
     if (TRUE == DEBUG) printf("ExtDecList\n");
     Node* ext_dec_list = node;
     while (NULL != ext_dec_list) {
         HashNode* hash = initSymbol(NULL, type, depth);
-        char* var_name = VarDec(hash, ext_dec_list->children[0]);
-        if (TRUE == checkAllow(hash, node->line)) {
+        VarDec(hash, ext_dec_list->children[0]);
+        if (TRUE == checkAllow(hash, ext_dec_list->line)) {
             insertSymbol(hash);
         } else {
             free(hash);
         }
-        hash = NULL;
         ext_dec_list = ext_dec_list->children[2];
     }
 }
@@ -128,8 +203,9 @@ void ExtDecList(Type* type, Node* node)
 Specifier : TYPE                0
           | StructSpecifier     1
 */
-Type* Specifier(Node* node)
+static Type* Specifier(Node* node)
 {
+    if (NULL == node) return NULL;
     if (TRUE == DEBUG) printf("Specifier\n");
     if (0 == node->prod_id) {
         if (0 == strcmp(node->children[0]->data.str, "int")) {
@@ -142,19 +218,17 @@ Type* Specifier(Node* node)
     }
 }
 
-// 这里我将结构体名也当成变量插入符号表，因为错误类型16是这样保证的。
+// 将结构体名也作为符号插入符号表以统一检测错误类型16
 /*
 StructSpecifier : STRUCT OptTag { DefList }     0
                 | STRUCT Tag                    1
 */
-Type* StructSpecifier(Node* node)
+static Type* StructSpecifier(Node* node)
 {
+    if (NULL == node) return NULL;
     if (TRUE == DEBUG) printf("StructSpecifier\n");
-    // structure是结构体域的头结点，存储的是结构体的名字
-    // 为了达到错误类型16，将结构体类型放到一个同名变量中，并将该变量插入符号表
     if (0 == node->prod_id) {  // STRUCT OptTag { DefList }
-        Type* type = (Type*)malloc(sizeof(Type));
-        type->kind = STRUCTURE;
+        Type* type = allocType(STRUCTURE);
         type->u.structure = initFieldList(NULL, NULL);
 
         FieldList* structure = type->u.structure;
@@ -175,12 +249,13 @@ Type* StructSpecifier(Node* node)
                 insertSymbol(struct_type);
             }
         }
-        // 对于匿名结构体，因为之后不可能再使用了，所以不需要插入符号表
+        // 对于匿名结构体，不需要插入符号表
         return type;
     } else {  // STRUCT Tag
-        char* name = node->children[1]->children[0]->data.str;
+        const char* name = node->children[1]->children[0]->data.str;
         HashNode* struct_type = findSymbol(name);
-        if (NULL == struct_type || STRUCTURE != struct_type->type->kind) {
+        if (NULL == struct_type || STRUCTURE != struct_type->type->kind ||
+            FALSE == checkStructType(struct_type)) {
             errorHandler(UNDEFINED_STRUCT, node->line, name);
             return NULL;
         }
@@ -192,42 +267,39 @@ Type* StructSpecifier(Node* node)
 VarDec : ID                 0
        | VarDec [ INT ]     1
 */
-char* VarDec(HashNode* hash, Node* node)
+static const char* VarDec(HashNode* hash, Node* node)
 {
+    if (NULL == node || NULL == hash) return NULL;
     if (TRUE == DEBUG) printf("VarDec\n");
     if (node->prod_id == 0) {
         hash->name = node->children[0]->data.str;
         return hash->name;
     } else {
-        Type* arr = (Type*)malloc(sizeof(Type));
-        arr->kind = ARRAY;
-        arr->u.array.size = node->children[2]->data.i;
+        Type* arr = allocType(ARRAY);
+        arr->u.array.size = (int)node->children[2]->data.i;
         arr->u.array.elem = hash->type;
-        if (hash->type->kind != ARRAY) {
+        if (hash->type == NULL || hash->type->kind != ARRAY) {
             arr->u.array.dim = 1;
         } else {
             arr->u.array.dim = hash->type->u.array.dim + 1;
         }
+        arr->u.array.space = 0;
         hash->type = arr;
         return VarDec(hash, node->children[0]);
     }
 }
 
-// 函数的参数列表应该入栈，在函数体内不可再定义
-// 交给上层来将函数插入符号表，因为不清楚是定义还是声明
-// 函数和结构体不同，函数的params链表第一个就是参数，而不是函数名代表的链表头
 /*
 FunDec : ID ( VarList )     0
        | ID ( )             1
 */
-HashNode* FunDec(Type* return_type, Node* node)
+static HashNode* FunDec(Type* return_type, Node* node)
 {
+    if (NULL == node) return NULL;
     if (TRUE == DEBUG) printf("FunDec\n");
-    Type* type = (Type*)malloc(sizeof(Type));
-    type->kind = FUNCTION;
+    Type* type = allocType(FUNCTION);
     type->u.function.return_type = return_type;
     HashNode* hash = initSymbol(node->children[0]->data.str, type, depth);
-    type = hash->type;
     if (1 == node->prod_id) {  // ID ( )
         type->u.function.params = NULL;
     } else {  // ID ( VarList )
@@ -243,7 +315,7 @@ HashNode* FunDec(Type* return_type, Node* node)
 VarList : ParamDec , VarList
         | ParamDec
 */
-FieldList* VarList(Node* node)
+static FieldList* VarList(Node* node)
 {
     if (TRUE == DEBUG) printf("VarList\n");
     Node* var_list = node;
@@ -257,25 +329,27 @@ FieldList* VarList(Node* node)
 /*
 ParamDec : Specifier VarDec
 */
-void ParamDec(Node* node)
+static void ParamDec(Node* node)
 {
+    if (NULL == node) return;
     if (TRUE == DEBUG) printf("ParamDec\n");
     Type* type = Specifier(node->children[0]);
+    if (NULL == type) return;
     HashNode* hash = initSymbol(NULL, type, depth);
-    char* var_name = VarDec(hash, node->children[1]);
+    VarDec(hash, node->children[1]);
     if (checkAllow(hash, node->line) == TRUE) {
         insertSymbol(hash);
     } else {
         free(hash);
     }
-    hash = NULL;
 }
 
 /*
 CompSt : { DefList StmtList }
 */
-void CompSt(Node* node, Type* return_type)
+static void CompSt(Node* node, Type* return_type)
 {
+    if (NULL == node) return;
     if (TRUE == DEBUG) printf("CompSt\n");
     push();
     DefList(node->children[1]);
@@ -288,7 +362,7 @@ void CompSt(Node* node, Type* return_type)
 StmtList : Stmt StmtList
          | %empty
 */
-void StmtList(Node* node, Type* return_type)
+static void StmtList(Node* node, Type* return_type)
 {
     if (NULL == node) return;
     if (TRUE == DEBUG) printf("StmtList\n");
@@ -308,41 +382,38 @@ Stmt : Exp ;                        0
      | IF ( Exp ) Stmt ELSE Stmt    4
      | WHILE ( Exp ) Stmt           5
 */
-void Stmt(Node* node, Type* return_type)
+static void Stmt(Node* node, Type* return_type)
 {
+    if (NULL == node) return;
     if (TRUE == DEBUG) printf("Stmt\n");
     if (0 == node->prod_id) {  // Exp ;
         Exp(node->children[0]);
     } else if (1 == node->prod_id) {  // CompSt
         CompSt(node->children[0], return_type);
     } else if (2 == node->prod_id) {  // RETURN Exp ;
-        if (NULL == return_type) {
-            errorHandler(UNHANDLED, node->line, "This RETURN statement shouldn't be here");
-            return;
-        }
         Type* type = Exp(node->children[1]);
+        if (NULL == return_type || NULL == type) return;
         if (checkType(type, return_type) == FALSE) {
             errorHandler(RETURN_TYPE_MISS, node->line, NULL);
-            return;
         }
     } else if (3 == node->prod_id) {  // IF ( Exp ) Stmt
         Type* type = Exp(node->children[2]);
-        if (NULL == type || type->kind != BASIC || type->u.basic != INT)
-            // 逻辑类型报错
+        if (NULL != type && (type->kind != BASIC || type->u.basic != INT)) {
             errorHandler(OP_TYPE_MISS, node->children[2]->line, NULL);
+        }
         Stmt(node->children[4], return_type);
     } else if (4 == node->prod_id) {  // IF ( Exp ) Stmt ELSE Stmt
         Type* type = Exp(node->children[2]);
-        if (NULL == type || type->kind != BASIC || type->u.basic != INT)
-            //  逻辑类型报错
+        if (NULL != type && (type->kind != BASIC || type->u.basic != INT)) {
             errorHandler(OP_TYPE_MISS, node->children[2]->line, NULL);
+        }
         Stmt(node->children[4], return_type);
         Stmt(node->children[6], return_type);
     } else if (5 == node->prod_id) {  // WHILE ( Exp ) Stmt
         Type* type = Exp(node->children[2]);
-        if (NULL == type || type->kind != BASIC || type->u.basic != INT)
-            //  逻辑类型报错
+        if (NULL != type && (type->kind != BASIC || type->u.basic != INT)) {
             errorHandler(OP_TYPE_MISS, node->children[2]->line, NULL);
+        }
         Stmt(node->children[4], return_type);
     } else {
         errorHandler(UNHANDLED, node->line, "Wrong Stmt prod_id");
@@ -353,7 +424,7 @@ void Stmt(Node* node, Type* return_type)
 DefList : Def DefList
         | %empty
 */
-FieldList* DefList(Node* node)
+static FieldList* DefList(Node* node)
 {
     if (NULL == node) return NULL;
     if (TRUE == DEBUG) printf("DefList\n");
@@ -372,20 +443,20 @@ FieldList* DefList(Node* node)
 /*
 Def : Specifier DecList ;
 */
-void Def(Node* node)
+static void Def(Node* node)
 {
+    if (NULL == node) return;
     if (TRUE == DEBUG) printf("Def\n");
     Type* type = Specifier(node->children[0]);
     if (NULL == type) return;
     DecList(type, node->children[1]);
-    return;
 }
 
 /*
 DecList : Dec
         | Dec , DecList
 */
-void DecList(Type* type, Node* node)
+static void DecList(Type* type, Node* node)
 {
     if (TRUE == DEBUG) printf("DecList\n");
     Node* dec_list = node;
@@ -393,34 +464,35 @@ void DecList(Type* type, Node* node)
         Dec(type, dec_list->children[0]);
         dec_list = dec_list->children[2];
     }
-    return;
 }
 
 /*
 Dec : VarDec            0
     | VarDec = Exp      1
 */
-void Dec(Type* type, Node* node)
+static void Dec(Type* type, Node* node)
 {
+    if (NULL == node) return;
     if (TRUE == DEBUG) printf("Dec\n");
     HashNode* hash = initSymbol(NULL, type, depth);
-    char* var_name = VarDec(hash, node->children[0]);
+    VarDec(hash, node->children[0]);
 
-    // try to insert to hashtable
     if (checkAllow(hash, node->line) == TRUE) {
         insertSymbol(hash);
         if (1 == node->prod_id) {
             if (TRUE == isStruct[depth]) {
                 errorHandler(STRUCT_FIELD_ERR, node->line, hash->name);
             } else {
-                // check "="
                 Type* exp_type = Exp(node->children[2]);
-                if (FALSE == checkType(hash->type, exp_type)) {
+                if (NULL != exp_type && FALSE == checkType(hash->type, exp_type)) {
                     errorHandler(ASSIGN_TYPE_MISS, node->line, NULL);
                 }
             }
         }
     } else {
+        if (1 == node->prod_id && FALSE == isStruct[depth]) {
+            Exp(node->children[2]);
+        }
         free(hash);
     }
 }
@@ -445,8 +517,7 @@ Exp : Exp "=" Exp       0
     | INT               16
     | FLOAT             17
 */
-
-Type* Exp(Node* node)
+static Type* Exp(Node* node)
 {
     if (TRUE == DEBUG) printf("Exp\n");
     if (NULL == node) return NULL;
@@ -455,24 +526,15 @@ Type* Exp(Node* node)
     } else if (17 == node->prod_id) {  // FLOAT
         return &Type_float;
     } else if (15 == node->prod_id) {  // ID
-        char* id_name = node->children[0]->data.str;
+        const char* id_name = node->children[0]->data.str;
         HashNode* id = findSymbol(id_name);
-        if (NULL == id) {
+        if (NULL == id || FUNCTION == id->type->kind || TRUE == checkStructType(id)) {
             errorHandler(UNDEFINED_VAR, node->line, id_name);
             return NULL;
-        }
-        // 因为Exp是嵌套的，所以这里类型是arr或struct或basic都可以，但绝不是func
-        if (FUNCTION == id->type->kind) {
-            errorHandler(UNDEFINED_VAR, node->line, id_name);
-            return NULL;
-        }
-        // 因为结构体类型名也存在符号表中，如果查找到的是类型，也要报错。
-        if (TRUE == checkStructType(id)) {
-            errorHandler(UNDEFINED_VAR, node->line, id_name);
         }
         return id->type;
-    } else if (11 == node->prod_id || 12 == node->prod_id) {  // 函数
-        char* id_name = node->children[0]->data.str;
+    } else if (11 == node->prod_id || 12 == node->prod_id) {  // 函数调用
+        const char* id_name = node->children[0]->data.str;
         HashNode* id = findSymbol(id_name);
         if (NULL == id) {
             errorHandler(UNDEFINED_FUNC, node->line, id_name);
@@ -486,53 +548,67 @@ Type* Exp(Node* node)
             if (checkFuncCall(id, node->children[2]) == FALSE) {
                 errorHandler(FUNC_PARAM_MISS, node->line, id_name);
             }
+        } else {  // ID ( )
+            if (id->type->u.function.params != NULL) {
+                errorHandler(FUNC_PARAM_MISS, node->line, id_name);
+            }
         }
         return id->type->u.function.return_type;
     } else if (8 == node->prod_id) {  // ( Exp )
         return Exp(node->children[1]);
-    } else if (9 == node->prod_id) {  //- Exp
-        return Exp(node->children[1]);
-    } else if (10 == node->prod_id) {  // "!" Exp
+    } else if (9 == node->prod_id) {  // - Exp
         Type* temp = Exp(node->children[1]);
-        if (NULL == temp || temp->kind != BASIC || temp->u.basic != INT) {
-            // 逻辑类型不匹配
+        if (NULL == temp) return NULL;
+        if (temp->kind != BASIC) {
             errorHandler(OP_TYPE_MISS, node->children[1]->line, NULL);
-            temp = NULL;
+            return NULL;
         }
         return temp;
+    } else if (10 == node->prod_id) {  // "!" Exp
+        Type* temp = Exp(node->children[1]);
+        if (NULL == temp) return NULL;
+        if (temp->kind != BASIC || temp->u.basic != INT) {
+            errorHandler(OP_TYPE_MISS, node->children[1]->line, NULL);
+            return NULL;
+        }
+        return &Type_int;
     } else if (13 == node->prod_id) {  // Exp [ Exp ]
         Type* arr = Exp(node->children[0]);
         Type* index = Exp(node->children[2]);
-        if (NULL == arr || NULL == index) return NULL;
+        if (NULL == arr) return NULL;
         if (arr->kind != ARRAY) {
+            const char* arr_name = "expression";
             Node* find_id = node->children[0];
-            while (find_id->type != TYPE_ID) find_id = find_id->children[0];
-            errorHandler(NOT_ARR, node->line, find_id->data.str);
+            if (find_id != NULL && find_id->prod_id == 14 && find_id->children[2] != NULL) {
+                arr_name = find_id->children[2]->data.str;
+            } else {
+                while (find_id != NULL && find_id->type != TYPE_ID) {
+                    find_id = find_id->children[0];
+                }
+                if (find_id != NULL && find_id->type == TYPE_ID) {
+                    arr_name = find_id->data.str;
+                }
+            }
+            errorHandler(NOT_ARR, node->line, arr_name);
             return NULL;
         }
-        if (index->kind != BASIC || index->u.basic != INT) {
+        if (NULL != index && (index->kind != BASIC || index->u.basic != INT)) {
             errorHandler(ARR_ACCESS_ERR, node->line, NULL);
-            // ! 这里让它正常返回，防止多报错误
-            // return NULL;
         }
-        // TODO 数组越界检查
         return arr->u.array.elem;
     } else if (14 == node->prod_id) {  // Exp . ID
         Type* st = Exp(node->children[0]);
-        if (st == NULL) {
-            return NULL;
-        }
+        if (st == NULL) return NULL;
         if (st->kind != STRUCTURE) {
             errorHandler(NOT_STRUCT, node->line, NULL);
-            st = NULL;
-        } else {
-            char* id_name = node->children[2]->data.str;
-            st = findFieldID(st, id_name);
-            if (st == NULL) {
-                errorHandler(STRUCT_FIELD_MISS, node->line, id_name);
-            }
+            return NULL;
         }
-        return st;
+        const char* id_name = node->children[2]->data.str;
+        Type* field_type = findFieldID(st, id_name);
+        if (field_type == NULL) {
+            errorHandler(STRUCT_FIELD_MISS, node->line, id_name);
+        }
+        return field_type;
     } else if (0 == node->prod_id) {  // Exp = Exp
         // 左值检查，只有ID, Exp [ Exp ], Exp . ID可作为左值
         Node* left = node->children[0];
@@ -540,21 +616,17 @@ Type* Exp(Node* node)
             errorHandler(ASSIGN_LEFT_MISS, node->line, NULL);
             return NULL;
         }
-        // 等于号类型检查
         Type* l = Exp(node->children[0]);
         Type* r = Exp(node->children[2]);
-        if (checkType(l, r) == FALSE) {
+        if (NULL != l && NULL != r && checkType(l, r) == FALSE) {
             errorHandler(ASSIGN_TYPE_MISS, node->line, NULL);
         }
-        //! 等于号应该返回什么？
-        return NULL != l ? l : (NULL != r ? r : NULL);
-
+        return NULL != l ? l : r;
     } else if (1 == node->prod_id || 2 == node->prod_id) {  // Exp && Exp, Exp || Exp
         Type* l = Exp(node->children[0]);
         Type* r = Exp(node->children[2]);
         if (NULL == l || NULL == r) return NULL;
         if (l->kind != BASIC || l->u.basic != INT || r->kind != BASIC || r->u.basic != INT) {
-            // 非逻辑类型报错
             errorHandler(OP_TYPE_MISS, node->children[2]->line, NULL);
             return NULL;
         }
@@ -563,35 +635,46 @@ Type* Exp(Node* node)
         Type* l = Exp(node->children[0]);
         Type* r = Exp(node->children[2]);
         if (NULL == l || NULL == r) return NULL;
-        if (l->kind != BASIC || r->kind != BASIC) return NULL;
+        if (l->kind != BASIC || r->kind != BASIC || l->u.basic != r->u.basic) {
+            errorHandler(OP_TYPE_MISS, node->line, NULL);
+            return NULL;
+        }
         return &Type_int;
     } else {  // Exp +-*/ Exp
-        // 如果运算符不匹配，只进行报错，并返回左边表达式的类型
         Type* l = Exp(node->children[0]);
         Type* r = Exp(node->children[2]);
         if (NULL == l || NULL == r) {
-            errorHandler(OP_TYPE_MISS, node->line, NULL);
-            return NULL != l ? l : (NULL != r ? r : NULL);
-        } else {
-            if (l->kind != BASIC || r->kind != BASIC || l->u.basic != r->u.basic) {
-                errorHandler(OP_TYPE_MISS, node->line, NULL);
-            }
-            return l;
+            return NULL;
         }
+        if (l->kind != BASIC || r->kind != BASIC || l->u.basic != r->u.basic) {
+            errorHandler(OP_TYPE_MISS, node->line, NULL);
+            return NULL;
+        }
+        return l;
     }
 }
 
-void analyseSemantic(Node* node)
+int analyseSemantic(Node* node)
 {
+    semantic_errs = 0;
+    visit_top = 0;
     memset(isStruct, FALSE, sizeof(isStruct));
+    memset(eq_cache, 0, sizeof(eq_cache));
+    resetSymbolTable();
+    initHashTable();
+
     func_head = initFuncRecord(NULL, 0, FALSE);
     Program(node);
     checkFuncDEF();
-    delField(0);
+
+    freeFuncRecords();
+    resetSymbolTable();
+    return semantic_errs;
 }
 
-void errorHandler(int error_code, int line, char* msg)
+static void errorHandler(int error_code, int line, const char* msg)
 {
+    semantic_errs += 1;
     printf("Error type %d at Line %d: ", error_code, line);
 
     switch (error_code) {
@@ -653,25 +736,21 @@ void errorHandler(int error_code, int line, char* msg)
         printf("Inconsistent declaration of function \"%s\".\n", msg);
         break;
     default:
-        printf("Unhandled Error: \"%s\".\n", msg);
+        printf("Unhandled Error: \"%s\".\n", msg ? msg : "");
         break;
     }
 }
 
-// 查看结构体的域，输出名字为name的域的类型
-// 输入为结构体的首个FieldList，相当于链表头
-Type* findFieldID(Type* type, char* name)
+static Type* findFieldID(Type* type, const char* name)
 {
     if (NULL == type || NULL == name) return NULL;
-    if (type->kind != STRUCTURE) return NULL;
-    // 找到真正的域
+    if (type->kind != STRUCTURE || type->u.structure == NULL) return NULL;
     FieldList* field = type->u.structure->next;
     while (field != NULL) {
         if (strcmp(field->name, name) == 0) {
             return field->type;
-        } else {
-            field = field->next;
         }
+        field = field->next;
     }
     return NULL;
 }
@@ -680,32 +759,33 @@ Type* findFieldID(Type* type, char* name)
 Args : Exp "," Args
      | Exp
 */
-// 逐个比较参数情况，如果匹配返回true，否则返回false
-int checkFuncCall(HashNode* hashnode, Node* node)
+static int checkFuncCall(HashNode* hashnode, Node* node)
 {
     if (TRUE == DEBUG) printf("checking func call ...\n");
-    if (NULL == hashnode) return FALSE;
-    if (hashnode->type->kind != FUNCTION) return FALSE;
+    if (NULL == hashnode || hashnode->type->kind != FUNCTION) return FALSE;
     FieldList* field = hashnode->type->u.function.params;
-    Type* arg_type = NULL;
     Node* args = node;
+    int match = TRUE;
     while (args != NULL) {
-        if (NULL == field) return FALSE;
-        arg_type = Exp(args->children[0]);
-        if (checkType(arg_type, field->type) == FALSE) return FALSE;
-        field = field->next;
+        Type* arg_type = Exp(args->children[0]);
+        if (NULL == field) {
+            match = FALSE;
+        } else {
+            if (NULL != arg_type && checkType(arg_type, field->type) == FALSE) {
+                match = FALSE;
+            }
+            field = field->next;
+        }
         args = args->children[2];
     }
-    if (NULL != field) return FALSE;
-    return TRUE;
+    if (NULL != field) match = FALSE;
+    return match;
 }
 
-// 检查类型是否匹配，用于等号或域匹配等
-int checkType(Type* l, Type* r)
+static int checkType(Type* l, Type* r)
 {
     if (DEBUG == TRUE) printf("checking type ...\n");
     if (NULL == l || NULL == r) return FALSE;
-    // 加快效率的大杀器！
     if (l == r) return TRUE;
     if (l->kind != r->kind) return FALSE;
     if (BASIC == l->kind) {
@@ -715,26 +795,38 @@ int checkType(Type* l, Type* r)
         Type *templ = l, *tempr = r;
         while (templ->kind == ARRAY) templ = templ->u.array.elem;
         while (tempr->kind == ARRAY) tempr = tempr->u.array.elem;
-        // 数组可以有多种元素选择
         return checkType(templ, tempr);
     } else if (STRUCTURE == l->kind) {
-        return checkField(l->u.structure->next, r->u.structure->next);
-    } else {  // FUNCTION
+        if (eqCacheLookup(l, r)) return TRUE;
+        for (int i = 0; i < visit_top; i++) {
+            if ((visit_l[i] == l && visit_r[i] == r) ||
+                (visit_l[i] == r && visit_r[i] == l)) {
+                return TRUE;
+            }
+        }
+        if (visit_top >= MAX_VISIT_DEPTH) return FALSE;
+        visit_l[visit_top] = l;
+        visit_r[visit_top] = r;
+        visit_top++;
+        int eq = checkField(l->u.structure->next, r->u.structure->next);
+        visit_top--;
+        if (eq) {
+            eqCacheInsert(l, r);
+        }
+        return eq;
+    } else {
         return FALSE;
     }
 }
 
-// 检查域是否等价，用于函数的参数列表和结构体域
-// 域中不允许含有函数类型
-// 域中内容是有序的，这里我用的是按序逐个比较
-int checkField(FieldList* field1, FieldList* field2)
+static int checkField(FieldList* field1, FieldList* field2)
 {
     if (TRUE == DEBUG) printf("checking field ...\n");
     FieldList* temp1 = field1;
     FieldList* temp2 = field2;
     while (temp1 != NULL && temp2 != NULL) {
         if (checkType(temp1->type, temp2->type) == FALSE) {
-            break;
+            return FALSE;
         }
         temp1 = temp1->next;
         temp2 = temp2->next;
@@ -743,9 +835,13 @@ int checkField(FieldList* field1, FieldList* field2)
     return TRUE;
 }
 
-FuncRecord* initFuncRecord(char* name, int line, int defined)
+static FuncRecord* initFuncRecord(const char* name, int line, int defined)
 {
-    FuncRecord* record = (FuncRecord*)malloc(sizeof(FuncRecord));
+    FuncRecord* record = (FuncRecord*)calloc(1, sizeof(FuncRecord));
+    if (record == NULL) {
+        perror("calloc");
+        exit(EXIT_FAILURE);
+    }
     record->name = name;
     record->line = line;
     record->defined = defined;
@@ -753,44 +849,52 @@ FuncRecord* initFuncRecord(char* name, int line, int defined)
     return record;
 }
 
-void addFuncRecord(char* name, int line, int defined)
+static void addFuncRecord(const char* name, int line, int defined)
 {
     FuncRecord* add = func_head;
     while (add->next != NULL) {
         add = add->next;
         if (strcmp(add->name, name) == 0) {
-            // 不更新行数，多次声明以第一次为准
             if (FALSE == add->defined) add->defined = defined;
             return;
         }
     }
     add->next = initFuncRecord(name, line, defined);
-    return;
+}
+
+static void freeFuncRecords(void)
+{
+    FuncRecord* cur = func_head;
+    while (cur != NULL) {
+        FuncRecord* next = cur->next;
+        free(cur);
+        cur = next;
+    }
+    func_head = NULL;
 }
 
 // 检查错误类型18：函数进行了声明但没有被定义
-int checkFuncDEF()
+static int checkFuncDEF(void)
 {
     FuncRecord* check = func_head;
-    int OK = TRUE;
-    while (check->next != NULL) {
+    int ok = TRUE;
+    while (check != NULL && check->next != NULL) {
         check = check->next;
         if (check->defined == FALSE) {
             errorHandler(FUNC_DEC_NO_DEF, check->line, check->name);
-            OK = FALSE;
+            ok = FALSE;
         }
     }
-    return OK;
+    return ok;
 }
 
 // 检查两个节点是否合法，包括同名检查和函数合法性检查
-int checkAllow(HashNode* hashnode, int line)
+static int checkAllow(HashNode* hashnode, int line)
 {
     if (TRUE == DEBUG) printf("checking allow ...\n");
     HashNode* exist = findSymbol(hashnode->name);
-    // 这个符号尚未插入到表中
     if (NULL == exist) return TRUE;
-    // 表中有但并没有在同一深度
+
     if (hashnode->depth != exist->depth) {
         if (hashnode->type->kind == FUNCTION) {
             errorHandler(REDEFINED_FUNC, line, hashnode->name);
@@ -802,13 +906,13 @@ int checkAllow(HashNode* hashnode, int line)
             }
             return TRUE;
         }
-    } else {  // 如果深度相同
+    } else {
         if ((hashnode->type->kind == FUNCTION) && (exist->type->kind == FUNCTION)) {
             if (hashnode->type->u.function.status == DEF && exist->type->u.function.status == DEF) {
                 errorHandler(REDEFINED_FUNC, line, hashnode->name);
                 return FALSE;
             }
-            if (hashnode->type->u.function.return_type != exist->type->u.function.return_type) {
+            if (checkType(hashnode->type->u.function.return_type, exist->type->u.function.return_type) == FALSE) {
                 errorHandler(FUNC_DEC_MISS, line, hashnode->name);
                 return FALSE;
             }
@@ -816,7 +920,6 @@ int checkAllow(HashNode* hashnode, int line)
                 errorHandler(FUNC_DEC_MISS, line, hashnode->name);
                 return FALSE;
             }
-            // 里面已经有DEC或DEF，这时不必再插入符号表
             if (hashnode->type->u.function.status == DEC) {
                 return FALSE;
             } else {
@@ -825,9 +928,7 @@ int checkAllow(HashNode* hashnode, int line)
             }
         } else {
             int err_code = 0;
-            if (hashnode->type->kind == STRUCTURE) {
-                err_code = isStruct[depth] == TRUE ? STRUCT_FIELD_ERR : REDEFINED_STRUCT;
-            } else if (hashnode->type->kind == FUNCTION) {
+            if (hashnode->type->kind == FUNCTION) {
                 err_code = REDEFINED_FUNC;
             } else {
                 err_code = isStruct[depth] == TRUE ? STRUCT_FIELD_ERR : REDEFINED_VAR;
@@ -838,12 +939,12 @@ int checkAllow(HashNode* hashnode, int line)
     }
 }
 
-// 检查当前符号是否是结构体类型
-// 结构体类型的特征是：①结构体域名不为空；②符号名与类型中结构体域名相同
-int checkStructType(HashNode* hashnode)
+// 检查当前符号是否是结构体类型定义本身（而非结构体变量）
+static int checkStructType(HashNode* hashnode)
 {
+    if (hashnode == NULL || hashnode->type == NULL) return FALSE;
     if (hashnode->type->kind != STRUCTURE) return FALSE;
-    if (NULL == hashnode->type->u.structure->name) return FALSE;
+    if (hashnode->type->u.structure == NULL || NULL == hashnode->type->u.structure->name) return FALSE;
     if (strcmp(hashnode->name, hashnode->type->u.structure->name) != 0) {
         return FALSE;
     }
